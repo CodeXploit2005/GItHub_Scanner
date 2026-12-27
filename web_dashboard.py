@@ -610,6 +610,18 @@ def api_findings():
     return jsonify(build_document(db_reader.db_path, run_id=rid))
 
 
+@app.route('/api/findings/reveal')
+def api_findings_reveal():
+    """Token-protected full key lookup for the local dashboard UI."""
+    gate = _auth_gate()
+    if gate:
+        return gate
+    run_id = request.args.get('run_id')
+    limit = min(int(request.args.get('limit', 1000)), 1000)
+    result = db_reader.get_keys(limit=limit, reveal=True, run_id=run_id)
+    return jsonify(result)
+
+
 @app.route('/api/findings/disposition', methods=['POST'])
 def api_set_finding_disposition():
     """按指纹更新处置状态。请求体只使用 fingerprint 和 disposition，响应不带回密钥。"""

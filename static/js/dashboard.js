@@ -30,7 +30,7 @@ const I18N = {
         disposition: "Trạng thái",
         platform: "Nền tảng",
         fingerprint: "ID",
-        apiKey: "API Key",
+        preview: "API Key",
         location: "Vị trí file",
         searchLabel: "Tìm kiếm",
         search: "Tìm theo key, đường dẫn file, nền tảng…",
@@ -91,7 +91,7 @@ const I18N = {
         disposition: "Disposition",
         platform: "Platform",
         fingerprint: "ID",
-        apiKey: "API Key",
+        preview: "API Key",
         location: "File Location",
         searchLabel: "Search",
         search: "Search key, file path, platform…",
@@ -151,8 +151,8 @@ const I18N = {
         dispositionChart: "处置状态",
         disposition: "处置",
         platform: "平台",
-        fingerprint: "ID",
-        apiKey: "API Key",
+        fingerprint: "指纹",
+        preview: "预览",
         location: "文件位置",
         searchLabel: "搜索",
         search: "搜索 Key、路径或平台…",
@@ -791,7 +791,7 @@ async function loadRevealedKeys(shouldRender = true) {
     }
     try {
         const qs = runQueryParam();
-        const url = qs ? `/api/keys?reveal=1&limit=1000&${qs}` : "/api/keys?reveal=1&limit=1000";
+        const url = qs ? `/api/findings/reveal?limit=1000&${qs}` : "/api/findings/reveal?limit=1000";
         const res = await fetch(url, {
             headers: { "X-API-Token": token },
         });
