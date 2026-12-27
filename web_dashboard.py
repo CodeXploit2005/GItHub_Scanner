@@ -36,7 +36,14 @@ import json
 import base64
 import hashlib
 import hmac
+import re
+import shutil
 import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -161,11 +168,29 @@ def _security_headers(resp):
     return resp
 
 
-def _run_sql():
-    rid = (current_run_id or "").strip()
-    if not rid:
+def _run_sql(run_id_override=None):
+    rid = (current_run_id if run_id_override is None else run_id_override) or ""
+    rid = rid.strip()
+    if not rid or rid == "all":
         return " WHERE 1=1", []
     return " WHERE run_id = ?", [rid]
+
+
+def _format_run_scope(scope: str):
+    raw = (scope or "").strip()
+    if raw.startswith("repo:"):
+        return "repo", raw[5:].strip()
+    if raw.startswith("org:"):
+        return "org", raw[4:].strip()
+    if raw.startswith("local:"):
+        path = raw[6:].strip()
+        # Clean up temporary clone paths like ...\aikeyscan_repo_xxxx\RepoName
+        m = re.search(r'aikeyscan_repo_[^\\/]+[\\/](.+)$', path)
+        if m:
+            return "repo", m.group(1).replace("\\", "/")
+        name = os.path.basename(path.rstrip("\\/")) or path
+        return "local", name
+    return "scan", raw or "Unknown"
 
 
 class DatabaseReader:
@@ -179,23 +204,110 @@ class DatabaseReader:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def get_stats(self):
-        """Get overall statistics"""
+    def get_runs(self, limit=50):
+        """Return scan history runs with per-run key counts."""
         conn = self.get_connection()
         cursor = conn.cursor()
-        where, params = _run_sql()
+        counts_by_run = {}
+        try:
+            for row in cursor.execute(
+                '''
+                SELECT COALESCE(run_id, '') AS run_id,
+                       COUNT(*) AS total_keys,
+                       SUM(CASE WHEN COALESCE(NULLIF(disposition, ''), 'open') = 'open' THEN 1 ELSE 0 END) AS open_keys,
+                       MAX(found_time) AS last_found
+                FROM leaked_keys
+                GROUP BY 1
+                '''
+            ).fetchall():
+                counts_by_run[row['run_id']] = {
+                    'total_keys': row['total_keys'] or 0,
+                    'open_keys': row['open_keys'] or 0,
+                    'last_found': row['last_found'] or '',
+                }
+        except sqlite3.OperationalError:
+            pass
+
+        runs = []
+        seen_ids = set()
+        try:
+            for row in cursor.execute(
+                '''
+                SELECT id, scope, started_at, finished_at
+                FROM scan_runs
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT ?
+                ''',
+                (limit,),
+            ).fetchall():
+                rid = row['id']
+                seen_ids.add(rid)
+                kind, label = _format_run_scope(row['scope'] or '')
+                c = counts_by_run.get(rid, {'total_keys': 0, 'open_keys': 0, 'last_found': ''})
+                runs.append({
+                    'id': rid,
+                    'kind': kind,
+                    'label': label,
+                    'scope': row['scope'] or '',
+                    'started_at': row['started_at'] or '',
+                    'finished_at': row['finished_at'] or '',
+                    'total_keys': c['total_keys'],
+                    'open_keys': c['open_keys'],
+                })
+        except sqlite3.OperationalError:
+            pass
+
+        # Include any orphan run_ids present in leaked_keys but not in scan_runs
+        for rid, c in counts_by_run.items():
+            if rid and rid not in seen_ids:
+                runs.append({
+                    'id': rid,
+                    'kind': 'scan',
+                    'label': rid,
+                    'scope': '',
+                    'started_at': c['last_found'],
+                    'finished_at': c['last_found'],
+                    'total_keys': c['total_keys'],
+                    'open_keys': c['open_keys'],
+                })
+
+        total_all = sum(v['total_keys'] for v in counts_by_run.values())
+        conn.close()
+        return {'runs': runs, 'total_all': total_all}
+
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a scan run and its associated leaked_keys rows."""
+        rid = (run_id or '').strip()
+        if not rid:
+            return False
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM leaked_keys WHERE run_id = ?', (rid,))
+        cursor.execute('DELETE FROM scan_runs WHERE id = ?', (rid,))
+        changed = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return changed > 0
+
+    def get_stats(self, run_id=None):
+        """Get overall statistics (optionally filtered to one run_id)"""
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        where, params = _run_sql(run_id)
 
         def _count(extra=""):
             return cursor.execute(
                 f"SELECT COUNT(*) FROM leaked_keys{where}{extra}", params
             ).fetchone()[0]
 
+        active_rid = (current_run_id if run_id is None else run_id) or ""
+        active_rid = "" if active_rid.strip() == "all" else active_rid.strip()
         stats = {
             'total_keys': _count(),
             'valid_keys': _count(' AND status = "valid"'),
             'invalid_keys': _count(' AND status = "invalid"'),
             'quota_exceeded': _count(' AND status = "quota_exceeded"'),
-            'run_id': (current_run_id or "").strip(),
+            'run_id': active_rid,
             'dispositions': {
                 'open': 0,
                 'notified': 0,
@@ -237,12 +349,12 @@ class DatabaseReader:
         return stats
 
     def get_keys(self, status=None, platform=None, limit=100, offset=0, search=None,
-                 reveal: bool = False):
+                 reveal: bool = False, run_id=None):
         """Get keys with filtering. api_key 默认脱敏，仅显式 reveal 且通过鉴权时返回明文"""
         conn = self.get_connection()
         cursor = conn.cursor()
 
-        where, params = _run_sql()
+        where, params = _run_sql(run_id)
         query = f'SELECT * FROM leaked_keys{where}'
 
         if status:
@@ -278,11 +390,11 @@ class DatabaseReader:
         conn.close()
         return {'keys': keys, 'total': total}
 
-    def get_platforms(self):
+    def get_platforms(self, run_id=None):
         """Get list of platforms"""
         conn = self.get_connection()
         cursor = conn.cursor()
-        where, params = _run_sql()
+        where, params = _run_sql(run_id)
         cursor.execute(
             f'SELECT DISTINCT platform FROM leaked_keys{where} ORDER BY platform',
             params,
@@ -295,6 +407,134 @@ class DatabaseReader:
 db_reader = DatabaseReader(os.getenv("DB_PATH", "leaked_keys.db"))
 current_run_id = ""
 
+# ---------------------------------------------------------------------------
+# Web-triggered scan runner (local / repo / org)
+# ---------------------------------------------------------------------------
+
+_scan_lock = threading.Lock()
+_scan_proc = None
+_scan_state = {
+    'running': False,
+    'mode': '',
+    'target': '',
+    'exit_code': None,
+    'started_at': None,
+    'finished_at': None,
+    'last_run_id': '',
+    'logs': [],
+}
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+
+def _append_scan_log(line: str):
+    clean = _ANSI_RE.sub('', line).rstrip('\r\n')
+    if not clean:
+        return
+    with _scan_lock:
+        _scan_state['logs'].append(clean)
+        if len(_scan_state['logs']) > 120:
+            _scan_state['logs'] = _scan_state['logs'][-120:]
+
+
+def _rmtree_readonly(func, path, _exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def _run_subprocess_stream(cmd, env, cwd=None):
+    global _scan_proc
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd or str(_APP_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        bufsize=1,
+    )
+    with _scan_lock:
+        _scan_proc = proc
+
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            _append_scan_log(line)
+
+    return proc.wait()
+
+
+def _run_scan_worker(cmd, env, clone_repo=None, no_git_history=False, gh_token=''):
+    global _scan_proc
+    exit_code = -1
+    tmpdir = None
+    try:
+        if clone_repo:
+            tmpdir = tempfile.mkdtemp(prefix='aikeyscan_repo_')
+            repo_name = clone_repo.split('/')[-1]
+            clone_dir = os.path.join(tmpdir, repo_name)
+            clone_url = f'https://github.com/{clone_repo}.git'
+
+            git_cmd = ['git']
+            if gh_token:
+                basic = base64.b64encode(f'x-access-token:{gh_token}'.encode('utf-8')).decode('ascii')
+                git_cmd.extend(['-c', f'http.extraHeader=AUTHORIZATION: basic {basic}'])
+            git_cmd.append('clone')
+            if no_git_history:
+                git_cmd.extend(['--depth', '1'])
+            git_cmd.extend([clone_url, clone_dir])
+
+            _append_scan_log(f'[FAST CLONE] Cloning {clone_repo} ...')
+            clone_env = env.copy()
+            clone_env['GIT_TERMINAL_PROMPT'] = '0'
+            clone_rc = _run_subprocess_stream(git_cmd, clone_env)
+            if clone_rc != 0:
+                _append_scan_log(f'[ERROR] git clone failed (exit code {clone_rc})')
+                exit_code = clone_rc
+                return
+
+            _append_scan_log(f'[FAST SCAN] Scanning cloned repo locally...')
+            cmd = list(cmd) + ['--scan-local', clone_dir]
+            if no_git_history:
+                cmd.append('--no-git-history')
+
+        exit_code = _run_subprocess_stream(cmd, env)
+
+        # Normalize scope for cloned GitHub repos & capture latest run_id
+        latest_rid = ''
+        try:
+            conn = db_reader.get_connection()
+            cur = conn.cursor()
+            if clone_repo:
+                cur.execute(
+                    "UPDATE scan_runs SET scope = ? WHERE scope = ?",
+                    (f'repo:{clone_repo}', f'local:{clone_dir}'),
+                )
+                conn.commit()
+            row = cur.execute('SELECT id FROM scan_runs ORDER BY rowid DESC LIMIT 1').fetchone()
+            if row:
+                latest_rid = row['id']
+            conn.close()
+        except Exception:
+            pass
+    except Exception as exc:
+        _append_scan_log(f'[ERROR] {exc}')
+        latest_rid = ''
+    finally:
+        if tmpdir and os.path.isdir(tmpdir):
+            shutil.rmtree(tmpdir, onerror=_rmtree_readonly)
+        with _scan_lock:
+            _scan_proc = None
+            _scan_state['running'] = False
+            _scan_state['exit_code'] = exit_code
+            _scan_state['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            if latest_rid:
+                _scan_state['last_run_id'] = latest_rid
+            current_stats['is_running'] = False
+
 
 # ============================================================================
 #                              Routes
@@ -306,11 +546,31 @@ def index():
     return render_template('dashboard.html')
 
 
+@app.route('/api/runs')
+def api_runs():
+    """Return scan history runs."""
+    try:
+        return jsonify(db_reader.get_runs())
+    except sqlite3.Error:
+        return jsonify({'runs': [], 'total_all': 0})
+
+
+@app.route('/api/runs/<run_id>', methods=['DELETE'])
+def api_delete_run(run_id):
+    """Delete a scan run and its findings (requires token)."""
+    gate = _auth_gate()
+    if gate:
+        return gate
+    ok = db_reader.delete_run(run_id)
+    return jsonify({'ok': ok, 'run_id': run_id})
+
+
 @app.route('/api/stats')
 def api_stats():
-    """Get current statistics"""
+    """Get current statistics (optionally filtered by run_id)"""
+    run_id = request.args.get('run_id')
     try:
-        db_stats = db_reader.get_stats()
+        db_stats = db_reader.get_stats(run_id=run_id)
     except sqlite3.Error:
         db_stats = {}
     db_stats.update(current_stats)
@@ -323,6 +583,7 @@ def api_keys():
     """Get keys with filtering（默认脱敏；reveal=1 需令牌）"""
     status = request.args.get('status')
     platform = request.args.get('platform')
+    run_id = request.args.get('run_id')
     limit = min(int(request.args.get('limit', 100)), 1000)
     offset = max(int(request.args.get('offset', 0)), 0)
     search = request.args.get('search')
@@ -333,7 +594,7 @@ def api_keys():
         if gate:
             return gate
 
-    result = db_reader.get_keys(status, platform, limit, offset, search, reveal=reveal)
+    result = db_reader.get_keys(status, platform, limit, offset, search, reveal=reveal, run_id=run_id)
     return jsonify(result)
 
 
@@ -341,7 +602,11 @@ def api_keys():
 def api_findings():
     """代理只读发现。永远不含明文 Key，忽略任何 reveal 参数。"""
     from findings_feed import build_document
-    rid = (current_run_id or "").strip() or None
+    req_rid = request.args.get('run_id')
+    if req_rid is not None:
+        rid = None if req_rid.strip() in ('', 'all') else req_rid.strip()
+    else:
+        rid = (current_run_id or "").strip() or None
     return jsonify(build_document(db_reader.db_path, run_id=rid))
 
 
@@ -436,6 +701,153 @@ def api_stats_update():
         if key in data:
             current_stats[key] = data[key]
     return jsonify({'status': 'ok'})
+
+
+@app.route('/api/scan/status')
+def api_scan_status():
+    """Return current web-triggered scan status and recent logs."""
+    with _scan_lock:
+        return jsonify({
+            'running': _scan_state['running'],
+            'mode': _scan_state['mode'],
+            'target': _scan_state['target'],
+            'exit_code': _scan_state['exit_code'],
+            'started_at': _scan_state['started_at'],
+            'finished_at': _scan_state['finished_at'],
+            'last_run_id': _scan_state['last_run_id'],
+            'logs': list(_scan_state['logs'][-60:]),
+        })
+
+
+@app.route('/api/scan/browse', methods=['POST'])
+def api_scan_browse():
+    """Open a native folder picker on localhost (requires token)."""
+    gate = _auth_gate()
+    if gate:
+        return gate
+    if DASHBOARD_HOST not in ('127.0.0.1', 'localhost'):
+        return jsonify({'error': 'Folder picker is only available on localhost'}), 403
+    if sys.platform != 'win32':
+        return jsonify({'error': 'Native folder picker is only supported on Windows'}), 400
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$f = New-Object System.Windows.Forms.Form; "
+        "$f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$d.Description = 'Select folder to scan'; "
+        "if ($d.ShowDialog($f) -eq 'OK') { Write-Output $d.SelectedPath }"
+    )
+    try:
+        res = subprocess.run(
+            ['powershell', '-NoProfile', '-STA', '-Command', ps_script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        chosen = (res.stdout or '').strip()
+        return jsonify({'path': chosen})
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+
+
+@app.route('/api/scan/start', methods=['POST'])
+def api_scan_start():
+    """Start a local, repo, or org scan in the background (requires token)."""
+    gate = _auth_gate()
+    if gate:
+        return gate
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'error': 'Invalid JSON payload'}), 400
+
+    mode = (payload.get('mode') or 'local').strip().lower()
+    target = (payload.get('target') or '').strip().strip('"').strip("'")
+    no_git_history = bool(payload.get('no_git_history', False))
+    github_token = (payload.get('github_token') or '').strip()
+
+    if not target:
+        return jsonify({'error': 'Target is required'}), 400
+
+    cmd = [
+        sys.executable,
+        str(_APP_DIR / 'main_v2.2.py'),
+        '--authorized',
+        '--db',
+        db_reader.db_path,
+    ]
+
+    clone_repo = None
+    if mode == 'local':
+        if not os.path.isdir(target):
+            return jsonify({'error': f'Folder not found: {target}'}), 400
+        cmd.extend(['--scan-local', target])
+        if no_git_history:
+            cmd.append('--no-git-history')
+    elif mode == 'repo':
+        # Accept full GitHub URLs like https://github.com/owner/repo.git as well as owner/repo
+        m = re.match(r'^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$', target, re.I)
+        if m:
+            target = m.group(1)
+        if not re.match(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$', target):
+            return jsonify({'error': 'Repository must be in owner/name format'}), 400
+        clone_repo = target
+    elif mode == 'org':
+        m = re.match(r'^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/?$', target, re.I)
+        if m:
+            target = m.group(1)
+        if not re.match(r'^[A-Za-z0-9_.-]+$', target):
+            return jsonify({'error': 'Invalid organization name'}), 400
+        cmd.extend(['--target-org', target])
+    else:
+        return jsonify({'error': 'Invalid scan mode'}), 400
+
+    env = os.environ.copy()
+    env['PYTHONIOENCODING'] = 'utf-8'
+    effective_gh_token = github_token or (os.environ.get('GITHUB_TOKENS', '').split(',')[0].strip())
+    if github_token:
+        env['GITHUB_TOKENS'] = github_token
+
+    with _scan_lock:
+        if _scan_state['running']:
+            return jsonify({'error': 'A scan is already running'}), 409
+        _scan_state['running'] = True
+        _scan_state['mode'] = mode
+        _scan_state['target'] = target
+        _scan_state['exit_code'] = None
+        _scan_state['started_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        _scan_state['finished_at'] = None
+        _scan_state['logs'] = [f'[START] mode={mode} target={target}']
+        current_stats['is_running'] = True
+
+    worker = threading.Thread(
+        target=_run_scan_worker,
+        args=(cmd, env, clone_repo, no_git_history, effective_gh_token),
+        daemon=True,
+    )
+    worker.start()
+    return jsonify({'ok': True, 'mode': mode, 'target': target})
+
+
+@app.route('/api/scan/stop', methods=['POST'])
+def api_scan_stop():
+    """Stop the currently running scan (requires token)."""
+    gate = _auth_gate()
+    if gate:
+        return gate
+
+    with _scan_lock:
+        proc = _scan_proc
+    if proc is None:
+        return jsonify({'ok': True, 'message': 'No scan running'})
+
+    try:
+        proc.terminate()
+        _append_scan_log('[STOP] Scan terminated by user')
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+    return jsonify({'ok': True})
 
 
 def configure(db_path: str = "", run_id: str = None, host: str = None) -> str:
